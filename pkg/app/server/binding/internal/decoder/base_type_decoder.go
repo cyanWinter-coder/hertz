@@ -52,9 +52,20 @@ type fieldInfo struct {
 	index       int
 	parentIndex []int
 	fieldName   string
+	fieldPath   string
 	tagInfos    []TagInfo
 	fieldType   reflect.Type
 	config      *DecodeConfig
+}
+
+// setFieldPath records the dot-joined path of the field, e.g. "Addr.Port".
+func (f *fieldInfo) setFieldPath(path string) {
+	f.fieldPath = path
+}
+
+// FieldPath returns the dot-joined path of the field.
+func (f *fieldInfo) FieldPath() string {
+	return f.fieldPath
 }
 
 type baseTypeFieldTextDecoder struct {

@@ -432,15 +432,10 @@ func TestJSON(t *testing.T) {
 		t.Error("expected an error, but get nil")
 	}
 	assert.DeepEqual(t, err.Error(), "'y' field is a 'required' parameter, but the request body does not have this parameter 'y'")
-	assert.DeepEqual(t, []string{"a1", "a2"}, (**recv.X).A)
-	assert.DeepEqual(t, int32(21), (**recv.X).B)
-	assert.DeepEqual(t, &[]uint16{31, 32}, (**recv.X).C)
-	assert.DeepEqual(t, float32(41), *(**recv.X).D)
-	assert.DeepEqual(t, metric("qps"), (**recv.X).E)
-	assert.DeepEqual(t, count(100), (**recv.X).F)
-	assert.DeepEqual(t, map[string]string{"a": "x"}, (**recv.X).M)
+	// a failed Bind is atomic: recv keeps its zero value
+	assert.True(t, recv.X == nil)
 	assert.DeepEqual(t, "", recv.Y)
-	assert.DeepEqual(t, (int64)(6), *recv.Z)
+	assert.DeepEqual(t, (*int64)(nil), recv.Z)
 }
 
 func TestNonstruct(t *testing.T) {
@@ -754,9 +749,9 @@ func TestOption(t *testing.T) {
 	recv = new(Recv)
 	err = DefaultBinder().Bind(req.Req, recv, nil)
 	assert.DeepEqual(t, err.Error(), "'c' field is a 'required' parameter, but the request body does not have this parameter 'X.c'")
-	assert.DeepEqual(t, 0, recv.X.C)
-	assert.DeepEqual(t, 0, recv.X.D)
-	assert.DeepEqual(t, "y1", recv.Y)
+	// a failed Bind is atomic: recv keeps its zero value
+	assert.True(t, recv.X == nil)
+	assert.DeepEqual(t, "", recv.Y)
 
 	bodyReader = strings.NewReader(`{
 			"y": "y1"
@@ -787,8 +782,9 @@ func TestOption(t *testing.T) {
 	binder := NewDefaultBinder(bindConfig)
 	err = binder.Bind(req.Req, recv2, nil)
 	assert.DeepEqual(t, err.Error(), "'X' field is a 'required' parameter, but the request does not have this parameter")
+	// a failed Bind is atomic: recv2 keeps its zero value
 	assert.True(t, recv2.X == nil)
-	assert.DeepEqual(t, "y1", recv2.Y)
+	assert.DeepEqual(t, "", recv2.Y)
 }
 
 func newRequest(u string, header http.Header, cookies []*http.Cookie, bodyReader io.Reader) *mockRequest {

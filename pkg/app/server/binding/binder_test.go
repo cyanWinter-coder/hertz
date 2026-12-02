@@ -940,10 +940,11 @@ func TestBind_JSONRequiredField(t *testing.T) {
 		t.Errorf("expected an error, but get nil")
 	}
 	assert.DeepEqual(t, "'c' field is a 'required' parameter, but the request body does not have this parameter 'n.n2.c'", err.Error())
-	assert.DeepEqual(t, 1, result.N.A)
-	assert.DeepEqual(t, 2, result.N.B)
+	// a failed Bind is atomic: result keeps its zero value
+	assert.DeepEqual(t, 0, result.N.A)
+	assert.DeepEqual(t, 0, result.N.B)
 	assert.DeepEqual(t, 0, result.N.N2.C)
-	assert.DeepEqual(t, 4, result.N.N2.D)
+	assert.DeepEqual(t, 0, result.N.N2.D)
 
 	bodyBytes = []byte(`{
     "n": {

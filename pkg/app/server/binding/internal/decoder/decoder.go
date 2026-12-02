@@ -51,6 +51,10 @@ import (
 
 type fieldDecoder interface {
 	Decode(req *protocol.Request, params param.Params, reqValue reflect.Value) error
+	// setFieldPath records the dot-joined path of the field, e.g. "Addr.Port".
+	setFieldPath(path string)
+	// FieldPath returns the dot-joined path of the field.
+	FieldPath() string
 }
 
 type Decoder func(req *protocol.Request, params param.Params, rv reflect.Value) error
@@ -78,7 +82,7 @@ func GetReqDecoder(rt reflect.Type, byTag string, config *DecodeConfig) (Decoder
 			continue
 		}
 
-		dec, err := getFieldDecoder(parentInfos{[]reflect.Type{el}, []int{}, ""}, el.Field(i), i, byTag, config)
+		dec, err := getFieldDecoder(parentInfos{[]reflect.Type{el}, []int{}, "", ""}, el.Field(i), i, byTag, config)
 		if err != nil {
 			return nil, err
 		}
@@ -89,14 +93,25 @@ func GetReqDecoder(rt reflect.Type, byTag string, config *DecodeConfig) (Decoder
 	}
 
 	return func(req *protocol.Request, params param.Params, rv reflect.Value) error {
+		// Decode every field and aggregate the failures with their field
+		// paths, so that one Bind call reports all failed fields at once.
+		var errs BindErrors
 		for _, decoder := range decoders {
 			err := decoder.Decode(req, params, rv)
 			if err != nil {
-				return err
+				errs = append(errs, &FieldError{FieldPath: decoder.FieldPath(), Err: err})
 			}
 		}
-
-		return nil
+		switch len(errs) {
+		case 0:
+			return nil
+		case 1:
+			// keep the single-error behavior unchanged: the original error
+			// (and its message) is returned as-is.
+			return errs[0].Err
+		default:
+			return errs
+		}
 	}, nil
 }
 
@@ -104,6 +119,17 @@ type parentInfos struct {
 	Types    []reflect.Type
 	Indexes  []int
 	JSONName string
+	// Path is the dot-joined path of Go field names from the root struct,
+	// e.g. "Addr" for the nested field Addr.Port.
+	Path string
+}
+
+// withFieldPath sets the field path on decoders created for one struct field.
+func withFieldPath(decs []fieldDecoder, path string) []fieldDecoder {
+	for _, dec := range decs {
+		dec.setFieldPath(path)
+	}
+	return decs
 }
 
 func getFieldDecoder(pInfo parentInfos, field reflect.StructField, index int, byTag string, config *DecodeConfig) ([]fieldDecoder, error) {
@@ -127,22 +153,28 @@ func getFieldDecoder(pInfo parentInfos, field reflect.StructField, index int, by
 		fieldTagInfos = getFieldTagInfoByTag(field, byTag)
 	}
 
+	// fieldPath is like 'Addr.Port' for error aggregation
+	fieldPath := field.Name
+	if len(pInfo.Path) != 0 {
+		fieldPath = pInfo.Path + "." + field.Name
+	}
+
 	// customized type decoder has the highest priority
 	if customizedFunc, exist := config.TypeUnmarshalFuncs[field.Type]; exist {
 		dec, err := getCustomizedFieldDecoder(field, index, fieldTagInfos, pInfo.Indexes, customizedFunc, config)
-		return dec, err
+		return withFieldPath(dec, fieldPath), err
 	}
 
 	// slice/array field decoder
 	if field.Type.Kind() == reflect.Slice || field.Type.Kind() == reflect.Array {
 		dec, err := getSliceFieldDecoder(field, index, fieldTagInfos, pInfo.Indexes, config)
-		return dec, err
+		return withFieldPath(dec, fieldPath), err
 	}
 
 	// map filed decoder
 	if field.Type.Kind() == reflect.Map {
 		dec, err := getMapTypeTextDecoder(field, index, fieldTagInfos, pInfo.Indexes, config)
-		return dec, err
+		return withFieldPath(dec, fieldPath), err
 	}
 
 	// struct field will be resolved recursively
@@ -153,7 +185,7 @@ func getFieldDecoder(pInfo parentInfos, field reflect.StructField, index int, by
 		switch el {
 		case reflect.TypeOf(multipart.FileHeader{}): // file binding
 			dec, err := getMultipartFileDecoder(field, index, fieldTagInfos, pInfo.Indexes, config)
-			return dec, err
+			return withFieldPath(dec, fieldPath), err
 		}
 		if !config.DisableStructFieldResolve { // decode struct type separately
 			structFieldDecoder, err := getStructTypeFieldDecoder(field, index, fieldTagInfos, pInfo.Indexes, config)
@@ -161,7 +193,7 @@ func getFieldDecoder(pInfo parentInfos, field reflect.StructField, index int, by
 				return nil, err
 			}
 			if structFieldDecoder != nil {
-				decoders = append(decoders, structFieldDecoder...)
+				decoders = append(decoders, withFieldPath(structFieldDecoder, fieldPath)...)
 			}
 		}
 
@@ -173,6 +205,7 @@ func getFieldDecoder(pInfo parentInfos, field reflect.StructField, index int, by
 		pIdx := pInfo.Indexes
 		if !field.Anonymous {
 			pInfo.JSONName = newParentJSONName
+			pInfo.Path = fieldPath
 		}
 		for i := 0; i < el.NumField(); i++ {
 			if el.Field(i).PkgPath != "" && !el.Field(i).Anonymous {
@@ -200,7 +233,7 @@ func getFieldDecoder(pInfo parentInfos, field reflect.StructField, index int, by
 
 	// base type decoder
 	dec, err := getBaseTypeTextDecoder(field, index, fieldTagInfos, pInfo.Indexes, config)
-	return dec, err
+	return withFieldPath(dec, fieldPath), err
 }
 
 // hasSameType determine if the same type is present in the parent-child relationship

@@ -178,10 +178,16 @@ func (b *defaultBinder) bindTag(req *protocol.Request, v interface{}, params par
 		return b.bindNonStruct(req, v)
 	}
 
+	// Bind into a scratch value seeded with the current one, and commit it
+	// to v only when every decoder succeeds, so that one Bind is atomic:
+	// a failed bind never leaves a half-bound object behind.
+	fresh := reflect.New(rv.Elem().Type())
+	fresh.Elem().Set(rv.Elem())
+
 	if len(tag) == 0 {
-		err := b.preBindBody(req, v)
+		err := b.preBindBody(req, fresh.Interface())
 		if err != nil {
-			return fmt.Errorf("bind body failed, err=%v", err)
+			return fmt.Errorf("bind body failed, err=%w", err)
 		}
 	}
 	cache := b.tagCache(tag)
@@ -189,7 +195,11 @@ func (b *defaultBinder) bindTag(req *protocol.Request, v interface{}, params par
 	if ok {
 		// cached fieldDecoder, fast path
 		decoder := cached.(decoderInfo)
-		return decoder.decoder(req, params, rv.Elem())
+		if err := decoder.decoder(req, params, fresh.Elem()); err != nil {
+			return err
+		}
+		rv.Elem().Set(fresh.Elem())
+		return nil
 	}
 	decodeConfig := &inDecoder.DecodeConfig{
 		LooseZeroMode:                      b.config.LooseZeroMode,
@@ -205,7 +215,11 @@ func (b *defaultBinder) bindTag(req *protocol.Request, v interface{}, params par
 	}
 
 	cache.Store(typeID, decoderInfo{decoder: decoder})
-	return decoder(req, params, rv.Elem())
+	if err := decoder(req, params, fresh.Elem()); err != nil {
+		return err
+	}
+	rv.Elem().Set(fresh.Elem())
+	return nil
 }
 
 func (b *defaultBinder) BindQuery(req *protocol.Request, v interface{}) error {
