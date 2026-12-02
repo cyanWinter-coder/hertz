@@ -80,6 +80,9 @@ func (c *chunkedBodyWriter) WriteHeader() error {
 	if c.err = WriteHeader(&c.r.Header, c.w); c.err != nil {
 		return c.err
 	}
+	// the status line and headers are now handed to the writer; the response
+	// is committed, so any later write failure has to close the connection.
+	c.r.MarkCommitted()
 	return nil
 }
 
@@ -91,13 +94,30 @@ func (c *chunkedBodyWriter) writeChunk(b []byte) error {
 }
 
 func (c *chunkedBodyWriter) Flush() error {
-	return c.w.Flush()
+	if c.err != nil {
+		// the stream already broke earlier; do not touch the connection again
+		return c.err
+	}
+	if err := c.w.Flush(); err != nil {
+		// remember the failure so later Write/Finalize become no-ops and
+		// return this same error instead of writing to a dead connection.
+		c.err = err
+		return err
+	}
+	return nil
 }
 
 // Finalize will write the ending chunk as well as trailer and flush the writer.
 // Warning: do not call this method by yourself, unless you know what you are doing.
 func (c *chunkedBodyWriter) Finalize() error {
-	if c.finalized || c.err != nil {
+	if c.finalized {
+		return c.err
+	}
+	if c.err != nil {
+		// A previous Write/Flush already failed. The response is committed and
+		// partially on the wire, so the connection is unrecoverable: writing
+		// the ending chunk or trailer now would only append unframeable bytes.
+		// Return the original error without any further write.
 		return c.err
 	}
 	c.finalized = true
@@ -109,11 +129,13 @@ func (c *chunkedBodyWriter) Finalize() error {
 		return err
 	}
 	// trailer which ends with \r\n
-	_, c.err = c.w.WriteBinary(c.r.Header.Trailer().Header())
-	if c.err == nil {
-		c.err = c.Flush()
+	if _, c.err = c.w.WriteBinary(c.r.Header.Trailer().Header()); c.err != nil {
+		return c.err
 	}
-	return c.err
+	if c.err = c.Flush(); c.err != nil {
+		return c.err
+	}
+	return nil
 }
 
 func (c *chunkedBodyWriter) release() {

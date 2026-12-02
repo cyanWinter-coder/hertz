@@ -277,6 +277,9 @@ func Write(resp *protocol.Response, w network.Writer) error {
 		return err
 	}
 	resp.Header.SetHeaderLength(len(header))
+	// the status line and headers are now handed to the writer; the response
+	// is committed and a later failure must result in closing the connection.
+	resp.MarkCommitted()
 	// Write body
 	if sendBody && bodyLen > 0 {
 		_, err = w.WriteBinary(body)
@@ -307,25 +310,35 @@ func writeBodyStream(resp *protocol.Response, w network.Writer, sendBody bool) (
 		}
 	}
 	if contentLength >= 0 {
-		if err = WriteHeader(&resp.Header, w); err == nil && sendBody {
-			if resp.ImmediateHeaderFlush {
-				err = w.Flush()
-			}
-			if err == nil {
-				err = ext.WriteBodyFixedSize(w, resp.BodyStream(), int64(contentLength))
+		if err = WriteHeader(&resp.Header, w); err == nil {
+			resp.MarkCommitted()
+			if sendBody {
+				if resp.ImmediateHeaderFlush {
+					err = w.Flush()
+				}
+				if err == nil {
+					err = ext.WriteBodyFixedSize(w, resp.BodyStream(), int64(contentLength))
+				}
 			}
 		}
 	} else {
 		resp.Header.SetContentLength(-1)
-		if err = WriteHeader(&resp.Header, w); err == nil && sendBody {
-			if resp.ImmediateHeaderFlush {
-				err = w.Flush()
-			}
-			if err == nil {
-				err = ext.WriteBodyChunked(w, resp.BodyStream())
-			}
-			if err == nil {
-				err = ext.WriteTrailer(resp.Header.Trailer(), w)
+		if err = WriteHeader(&resp.Header, w); err == nil {
+			resp.MarkCommitted()
+			if sendBody {
+				if resp.ImmediateHeaderFlush {
+					err = w.Flush()
+				}
+				if err == nil {
+					err = ext.WriteBodyChunked(w, resp.BodyStream())
+				}
+				// The response is already on the wire: if the body failed
+				// halfway, appending a trailer would corrupt the stream with
+				// bytes the peer cannot frame. Stop here and let the caller
+				// tear the connection down.
+				if err == nil {
+					err = ext.WriteTrailer(resp.Header.Trailer(), w)
+				}
 			}
 		}
 	}

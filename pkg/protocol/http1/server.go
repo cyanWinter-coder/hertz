@@ -59,6 +59,10 @@ var (
 	errIdleTimeout     = errs.New(errs.ErrIdleTimeout, errs.ErrorTypePrivate, nil)
 	errShortConnection = errs.New(errs.ErrShortConnection, errs.ErrorTypePublic, "server is going to close the connection")
 	errUnexpectedEOF   = errs.NewPublic(io.ErrUnexpectedEOF.Error() + " when reading request")
+	// errResponseCommitted is returned when a write is attempted after the
+	// response status line was already sent. The connection must be closed in
+	// that case instead of emitting a duplicate status line.
+	errResponseCommitted = errors.New("response already committed")
 
 	disabaleRequestContextPool = false
 )
@@ -371,6 +375,13 @@ func (s Server) Serve(c context.Context, conn network.Conn) (err error) {
 			})
 		}
 		if err = writeResponse(ctx, zw); err != nil {
+			// The response may already be partially on the wire, so the
+			// connection cannot be reused. Mark it for close and return the
+			// original error without attempting another response (which
+			// would emit a second status line).
+			if ctx.Response.IsCommitted() {
+				ctx.SetConnectionClose()
+			}
 			return
 		}
 
@@ -389,6 +400,12 @@ func (s Server) Serve(c context.Context, conn network.Conn) (err error) {
 		}
 		// Flush the response.
 		if err = zw.Flush(); err != nil {
+			// Flushing a committed response failed mid-stream: the peer got a
+			// partial response. Force the connection to close so it can never
+			// be recycled with this response's state left on it.
+			if ctx.Response.IsCommitted() {
+				ctx.SetConnectionClose()
+			}
 			return
 		}
 		if s.EnableTrace {
@@ -470,16 +487,18 @@ func writeErrorResponse(zw network.Writer, ctx *app.RequestContext, serverName [
 
 func writeResponse(ctx *app.RequestContext, w network.Writer) error {
 	// Skip default response writing logic if it has been hijacked
-	if ctx.Response.GetHijackWriter() != nil {
-		return ctx.Response.GetHijackWriter().Finalize()
+	if hijackWriter := ctx.Response.GetHijackWriter(); hijackWriter != nil {
+		return hijackWriter.Finalize()
 	}
 
-	err := resp.Write(&ctx.Response, w)
-	if err != nil {
-		return err
+	// A committed response already has its status line on the wire (or in the
+	// writer buffer). Writing it again would emit a second, duplicate status
+	// code, so refuse rather than corrupting the stream.
+	if ctx.Response.IsCommitted() {
+		return errResponseCommitted
 	}
 
-	return err
+	return resp.Write(&ctx.Response, w)
 }
 
 func defaultErrorHandler(ctx *app.RequestContext, err error) {

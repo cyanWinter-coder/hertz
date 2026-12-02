@@ -101,6 +101,25 @@ type Response struct {
 
 	// If set a hijackWriter, hertz will skip the default header/body writer process.
 	hijackWriter network.ExtWriter
+
+	// committed is true once the response status line and headers have been
+	// handed to the underlying writer. After that the response is on the wire
+	// (or in its buffer): any later write failure leaves the connection in an
+	// unrecoverable state, so callers must stop writing and close the
+	// connection instead of trying to send another response.
+	committed bool
+}
+
+// IsCommitted reports whether the response has already been committed, i.e.
+// its status line and headers were written to the underlying connection.
+func (resp *Response) IsCommitted() bool {
+	return resp.committed
+}
+
+// MarkCommitted flags the response as committed. It is called by the http1
+// response writers right after the headers are written successfully.
+func (resp *Response) MarkCommitted() {
+	resp.committed = true
 }
 
 func (resp *Response) GetHijackWriter() network.ExtWriter {
@@ -285,6 +304,7 @@ func (resp *Response) Reset() {
 	resp.laddr = nil
 	resp.ImmediateHeaderFlush = false
 	resp.hijackWriter = nil
+	resp.committed = false
 }
 
 func (resp *Response) resetSkipHeader() {
