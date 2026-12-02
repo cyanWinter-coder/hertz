@@ -1643,7 +1643,28 @@ func TestRouterParamNames(t *testing.T) {
 	// Routes
 	e.addRoute(consts.MethodGet, "/users", handlerFunc("/users"))
 	e.addRoute(consts.MethodGet, "/users/:id", handlerFunc("/users/:id"))
+	// A deeper route forking into a brand-new branch may pick its own name
+	// for the shared segment: the two routes never resolve through the same
+	// leaf, so the names cannot overwrite each other.
 	e.addRoute(consts.MethodGet, "/users/:uid/files/:fid", handlerFunc("/users/:uid/files/:fid"))
+
+	// Reusing the exact wildcard position of an existing route while keeping
+	// the same suffix shape requires the same parameter name. Previously the
+	// later registration silently overwrote the param name of the shared node;
+	// now the conflict is rejected and the owning route is reported as source.
+	recv := catchPanic(func() {
+		e.addRoute(consts.MethodGet, "/users/:other/files/:fid", handlerFunc("/users/:other/files/:fid"))
+	})
+	if recv == nil {
+		t.Fatalf("expected panic while reusing a shared wildcard node with a different param name")
+	}
+	conflict, ok := recv.(*routeConflictError)
+	if !ok {
+		t.Fatalf("expected *routeConflictError, got %T: %v", recv, recv)
+	}
+	if conflict.existPath != "/users/:uid/files/:fid" {
+		t.Fatalf("expected conflict source '/users/:uid/files/:fid', got %q", conflict.existPath)
+	}
 
 	testCases := []struct {
 		whenMethod  string

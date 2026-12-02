@@ -251,11 +251,13 @@ func testRoutes(t *testing.T, routes []testRoute) {
 
 	for _, route := range routes {
 		recv := catchPanic(func() {
-			tree.addRoute(route.path, []app.HandlerFunc{
+			if err := tree.addRoute(route.path, []app.HandlerFunc{
 				func(c context.Context, ctx *app.RequestContext) {
 					fmt.Println("test")
 				},
-			})
+			}); err != nil {
+				panic(err)
+			}
 		})
 
 		if route.conflict {
@@ -317,7 +319,9 @@ func TestTreeDuplicatePath(t *testing.T) {
 	}
 	for _, route := range routes {
 		recv := catchPanic(func() {
-			tree.addRoute(route, fakeHandler(route))
+			if err := tree.addRoute(route, fakeHandler(route)); err != nil {
+				panic(err)
+			}
 		})
 		if recv != nil {
 			t.Fatalf("panic inserting route '%s': %v", route, recv)
@@ -325,7 +329,9 @@ func TestTreeDuplicatePath(t *testing.T) {
 
 		// Add again
 		recv = catchPanic(func() {
-			tree.addRoute(route, fakeHandler(route))
+			if err := tree.addRoute(route, fakeHandler(route)); err != nil {
+				panic(err)
+			}
 		})
 		if recv == nil {
 			t.Fatalf("no panic while inserting duplicate route '%s", route)

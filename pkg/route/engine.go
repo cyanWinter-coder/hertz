@@ -128,9 +128,14 @@ type Engine struct {
 
 	// route
 	RouterGroup
-	trees MethodTrees
+	// routeMu makes registrations atomic with respect to each other.
+	// Request matching never takes the lock: it reads trees through an
+	// immutable snapshot that is only replaced by a fully validated
+	// registration, so hot route additions cannot disturb in-flight requests.
+	routeMu sync.RWMutex
+	trees   MethodTrees
 
-	maxParams uint16
+	maxParams atomic.Uint32
 
 	allNoMethod app.HandlersChain
 	allNoRoute  app.HandlersChain
@@ -293,7 +298,7 @@ const (
 //
 // Set the Request filed before use it for handlers
 func (engine *Engine) NewContext() *app.RequestContext {
-	return app.NewContext(engine.maxParams)
+	return app.NewContext(uint16(engine.maxParams.Load()))
 }
 
 // Shutdown starts the server's graceful exit by next steps:
@@ -714,21 +719,52 @@ func (engine *Engine) addRoute(method, path string, handlers app.HandlersChain) 
 		debugPrintRoute(method, path, handlers)
 	}
 
-	methodRouter := engine.trees.get(method)
+	engine.routeMu.Lock()
+	defer engine.routeMu.Unlock()
+
+	// Build the new table on private copies. addRoute only swaps the trees
+	// in after every node of the registration is in place, so on conflict the
+	// live routing table stays byte-for-byte unchanged (no half-inserted
+	// prefix nodes) and in-flight requests keep using the previous table.
+	trees := engine.cloneTrees()
+	methodRouter := trees.get(method)
 	if methodRouter == nil {
 		methodRouter = &router{method: method, root: &node{}}
-		engine.trees = append(engine.trees, methodRouter)
+		trees = append(trees, methodRouter)
 	}
-	methodRouter.addRoute(path, handlers)
+	if err := methodRouter.addRoute(path, handlers); err != nil {
+		panic(err)
+	}
+	engine.trees = trees
 
 	// Update maxParams
-	if paramsCount := countParams(path); paramsCount > engine.maxParams {
-		engine.maxParams = paramsCount
+	if paramsCount := countParams(path); paramsCount > uint16(engine.maxParams.Load()) {
+		engine.maxParams.Store(uint32(paramsCount))
 	}
 }
 
+// cloneTrees produces an independent, deeply copied routing table. The caller
+// must hold routeMu's write lock.
+func (engine *Engine) cloneTrees() MethodTrees {
+	cloned := make(MethodTrees, len(engine.trees), cap(engine.trees)+1)
+	for i, tree := range engine.trees {
+		cloned[i] = tree.clone()
+	}
+	return cloned
+}
+
+// snapshotTrees returns the routing table visible at call time. A read lock
+// only guards the slice header swap; the returned trees are never mutated in
+// place after publication, so requests can traverse them lock-free afterwards.
+func (engine *Engine) snapshotTrees() MethodTrees {
+	engine.routeMu.RLock()
+	trees := engine.trees
+	engine.routeMu.RUnlock()
+	return trees
+}
+
 func (engine *Engine) PrintRoute(method string) {
-	root := engine.trees.get(method)
+	root := engine.snapshotTrees().get(method)
 	printNode(root.root, 0)
 }
 
@@ -783,13 +819,15 @@ func (engine *Engine) ServeHTTP(c context.Context, ctx *app.RequestContext) {
 	}
 
 	// if Params is re-assigned in HandlerFunc and the capacity is not enough we need to realloc
-	maxParams := int(engine.maxParams)
+	maxParams := int(engine.maxParams.Load())
 	if cap(ctx.Params) < maxParams {
 		ctx.Params = make(param.Params, 0, maxParams)
 	}
 
-	// Find root of the tree for the given HTTP method
-	t := engine.trees
+	// Snapshot the complete, immutable routing table for this request. Any
+	// concurrent registration swaps engine.trees atomically but can never
+	// mutate the table we hold here.
+	t := engine.snapshotTrees()
 	paramsPointer := &ctx.Params
 	for i, tl := 0, len(t); i < tl; i++ {
 		if t[i].method != httpMethod {
@@ -817,7 +855,7 @@ func (engine *Engine) ServeHTTP(c context.Context, ctx *app.RequestContext) {
 	}
 
 	if engine.options.HandleMethodNotAllowed {
-		for _, tree := range engine.trees {
+		for _, tree := range t {
 			if tree.method == httpMethod {
 				continue
 			}
@@ -1042,7 +1080,7 @@ func (engine *Engine) hijackConnHandler(c network.Conn, h app.HijackHandler) {
 // Routes returns a slice of registered routes, including some useful information, such as:
 // the http method, path and the handler name.
 func (engine *Engine) Routes() (routes RoutesInfo) {
-	for _, tree := range engine.trees {
+	for _, tree := range engine.snapshotTrees() {
 		routes = iterate(tree.method, routes, tree.root)
 	}
 

@@ -78,6 +78,45 @@ func countParams(path string) uint16 {
 	return n
 }
 
+// clone returns a deep copy of the method tree. Registrations are applied to
+// the clone first and only swapped in once they fully succeed, so a failed
+// registration can never leave partial nodes in the live table and in-flight
+// requests keep traversing the immutable tree they started with.
+func (r *router) clone() *router {
+	if r == nil {
+		return nil
+	}
+	return &router{
+		method: r.method,
+		root:   r.root.clone(nil),
+	}
+}
+
+func (n *node) clone(parent *node) *node {
+	if n == nil {
+		return nil
+	}
+	cp := &node{
+		kind:     n.kind,
+		label:    n.label,
+		prefix:   n.prefix,
+		parent:   parent,
+		ppath:    n.ppath,
+		pnames:   append([]string(nil), n.pnames...),
+		handlers: n.handlers,
+		isLeaf:   n.isLeaf,
+	}
+	if n.children != nil {
+		cp.children = make(children, len(n.children))
+		for i, child := range n.children {
+			cp.children[i] = child.clone(cp)
+		}
+	}
+	cp.paramChild = n.paramChild.clone(cp)
+	cp.anyChild = n.anyChild.clone(cp)
+	return cp
+}
+
 type (
 	node struct {
 		kind     kind
@@ -148,7 +187,12 @@ func checkPathValid(path string) {
 }
 
 // addRoute adds a node with the given handle to the path.
-func (r *router) addRoute(path string, h app.HandlersChain) {
+//
+// It returns a non-nil error instead of mutating the tree when the new route
+// conflicts with an already registered one, so callers can validate before the
+// live routing table is touched. Malformed paths still panic: they are
+// programming errors rather than runtime conflicts.
+func (r *router) addRoute(path string, h app.HandlersChain) error {
 	checkPathValid(path)
 
 	var (
@@ -166,7 +210,9 @@ func (r *router) addRoute(path string, h app.HandlersChain) {
 		if path[i] == paramLabel {
 			j := i + 1
 
-			r.insert(path[:i], nil, skind, nilString, nil)
+			if err := r.insert(path[:i], nil, skind, nilString, nil, ppath, nilString); err != nil {
+				return err
+			}
 			for ; i < lcpIndex && path[i] != '/'; i++ {
 			}
 
@@ -176,23 +222,36 @@ func (r *router) addRoute(path string, h app.HandlersChain) {
 
 			if i == lcpIndex {
 				// path node is last fragment of route path. ie. `/users/:id`
-				r.insert(path[:i], h, pkind, ppath, pnames)
-				return
+				return r.insert(path[:i], h, pkind, ppath, pnames, ppath, nilString)
 			} else {
-				r.insert(path[:i], nil, pkind, nilString, pnames)
+				// suffix is the static remainder the new route reaches after
+				// this wildcard node, used to tell a sibling fork from a shared
+				// wildcard position when the node already ends another route.
+				suffix := ppath[i:]
+				if err := r.insert(path[:i], nil, pkind, nilString, pnames, ppath, suffix); err != nil {
+					return err
+				}
 			}
 		} else if path[i] == anyLabel {
-			r.insert(path[:i], nil, skind, nilString, nil)
+			if err := r.insert(path[:i], nil, skind, nilString, nil, ppath, nilString); err != nil {
+				return err
+			}
 			pnames = append(pnames, path[i+1:])
-			r.insert(path[:i+1], h, akind, ppath, pnames)
-			return
+			return r.insert(path[:i+1], h, akind, ppath, pnames, ppath, nilString)
 		}
 	}
 
-	r.insert(path, h, skind, ppath, pnames)
+	return r.insert(path, h, skind, ppath, pnames, ppath, nilString)
 }
 
-func (r *router) insert(path string, h app.HandlersChain, t kind, ppath string, pnames []string) {
+// insert walks the tree and creates the missing nodes for a single fragment of
+// a registration. fullPath is the pristine route path and is only used to
+// build conflict errors; ppath is stored on a node when it carries handlers.
+// suffix is non-empty only for an intermediate wildcard insert (h == nil): it
+// is the path remainder reached after the wildcard, used to distinguish a
+// sibling fork (brand-new branch) from a shared wildcard position whose name
+// must stay consistent.
+func (r *router) insert(path string, h app.HandlersChain, t kind, ppath string, pnames []string, fullPath, suffix string) error {
 	currentNode := r.root
 	if currentNode == nil {
 		panic("hertz: invalid node")
@@ -296,16 +355,168 @@ func (r *router) insert(path string, h app.HandlersChain, t kind, ppath string, 
 		} else {
 			// Node already exists
 			if currentNode.handlers != nil && h != nil {
-				panic("handlers are already registered for path '" + ppath + "'")
+				return newConflictError(fullPath, currentNode.ppath, currentNode.prefix)
 			}
 
-			if h != nil {
+			if t == pkind || t == akind {
+				// A wildcard node already occupies this position. Its pname
+				// list is the single source of keys used by find() for every
+				// route through the node, so the parameter name is binding
+				// unless the new route merely forks into a brand-new branch:
+				//
+				//	 node handler \ new fragment   ends here (h != nil)   descends (h == nil)
+				//	 present                        duplicate, rejected     fork only if the
+				//	                                                          remainder is new
+				//	 absent                         fork                    binding (shared node)
+				//
+				// A descending route reuses the leaf name when its remainder
+				// merges into an existing subtree; when the leaf has no
+				// descendants the remainder necessarily opens a new branch and
+				// the two routes keep independent param names.
+				//
+				// pnames holds the names of all wildcards in the new route,
+				// while the node stores names up to its own depth, so the name
+				// at this node is read by depth index.
+				siblingFork := h != nil && currentNode.handlers == nil
+				if h == nil && currentNode.handlers != nil {
+					siblingFork = !currentNode.covers(suffix)
+				}
+				if !siblingFork && len(currentNode.pnames) > 0 && len(pnames) >= len(currentNode.pnames) {
+					newName := pnames[len(currentNode.pnames)-1]
+					if existingName := wildcardName(currentNode); existingName != "" && newName != existingName {
+						return newParamNameConflictError(fullPath, currentNode, newName, existingName)
+					}
+				}
+				if h != nil {
+					// First route ending on this node: fix the parameter name
+					// for this wildcard position.
+					currentNode.handlers = h
+					currentNode.ppath = ppath
+					currentNode.pnames = pnames
+				}
+			} else if h != nil {
 				currentNode.handlers = h
 				currentNode.ppath = ppath
 				currentNode.pnames = pnames
 			}
 		}
-		return
+		return nil
+	}
+}
+
+// hasDescendants reports whether any route continues below the node.
+func (n *node) hasDescendants() bool {
+	return len(n.children) > 0 || n.paramChild != nil || n.anyChild != nil
+}
+
+// covers reports whether the given suffix (the path remainder immediately
+// following this wildcard node) is reachable through this node's descendant
+// subtree. A route whose remainder merges into an existing branch keeps
+// sharing the wildcard position; a remainder that opens a brand-new branch is
+// a sibling fork. The walk mirrors find()'s static > param > any preference.
+func (n *node) covers(suffix string) bool {
+	if !n.hasDescendants() {
+		// Leaf wildcard node: every descending route opens a new branch.
+		return false
+	}
+	cur := n
+	search := suffix
+	for len(search) > 0 {
+		var next *node
+		if c := cur.findChild(search[0]); c != nil {
+			next = c
+		} else if cur.paramChild != nil && cur.paramChild != cur {
+			next = cur.paramChild
+		} else if cur.anyChild != nil {
+			next = cur.anyChild
+		} else {
+			return false
+		}
+
+		if next.kind == skind {
+			if len(search) < len(next.prefix) || search[:len(next.prefix)] != next.prefix {
+				return false
+			}
+			search = search[len(next.prefix):]
+			cur = next
+			continue
+		}
+
+		if next.kind == akind {
+			// A catch-all absorbs every remaining suffix.
+			return true
+		}
+
+		// Param node: consume one path segment, then keep walking the suffix.
+		cur = next
+		if end := strings.IndexByte(search, '/'); end != -1 {
+			search = search[end:]
+		} else {
+			search = ""
+		}
+	}
+	return cur != n && (cur.handlers != nil || cur.hasDescendants())
+}
+
+// wildcardName returns the parameter name stored on an existing param/any
+// node. Nodes without a registered route of their own (intermediate nodes)
+// only keep the single name of the wildcard occupying this position.
+func wildcardName(n *node) string {
+	if len(n.pnames) > 0 {
+		return n.pnames[len(n.pnames)-1]
+	}
+	return ""
+}
+
+// routeConflictError describes a failed registration together with the
+// already-registered route that owns the conflicting node, so callers can tell
+// where the conflict comes from.
+type routeConflictError struct {
+	newPath      string
+	existPath    string
+	nodePrefix   string
+	existingName string
+	newName      string
+}
+
+func newConflictError(newPath, existPath, nodePrefix string) *routeConflictError {
+	return &routeConflictError{
+		newPath:    newPath,
+		existPath:  existPath,
+		nodePrefix: nodePrefix,
+	}
+}
+
+func newParamNameConflictError(newPath string, owner *node, newName, existingName string) *routeConflictError {
+	// An intermediate wildcard node does not end a route itself; walk up to
+	// the nearest node carrying a registered route so the error can always
+	// name the source of the conflict.
+	existPath := owner.ppath
+	for n := owner.parent; n != nil && existPath == ""; n = n.parent {
+		existPath = n.ppath
+	}
+	return &routeConflictError{
+		newPath:      newPath,
+		existPath:    existPath,
+		nodePrefix:   owner.prefix,
+		existingName: existingName,
+		newName:      newName,
+	}
+}
+
+func (e *routeConflictError) Error() string {
+	switch {
+	case e.existingName != "":
+		if e.existPath != "" {
+			return fmt.Sprintf("route '%s' uses param name '%s' where existing route '%s' already uses '%s' at node '%s'",
+				e.newPath, e.newName, e.existPath, e.existingName, e.nodePrefix)
+		}
+		return fmt.Sprintf("route '%s' uses param name '%s' where an existing route already uses '%s' at node '%s'",
+			e.newPath, e.newName, e.existingName, e.nodePrefix)
+	case e.existPath != "":
+		return fmt.Sprintf("route '%s' conflicts with existing route '%s' at node '%s'", e.newPath, e.existPath, e.nodePrefix)
+	default:
+		return fmt.Sprintf("handlers are already registered for path '%s'", e.newPath)
 	}
 }
 
