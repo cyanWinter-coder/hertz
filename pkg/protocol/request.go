@@ -633,6 +633,20 @@ func (req *Request) IsBodyStream() bool {
 	return req.bodyStream != nil && req.bodyStream != NoBody
 }
 
+// IsReplayable reports whether the request body can be written again on a
+// retry without the caller re-supplying it.
+//
+// Bodies backed by retained bytes (SetBody, SetBodyRaw, SetBodyString,
+// form arguments and buffered bodies) are replayable because their bytes
+// stay in the request. A body installed through SetBodyStream is consumed
+// while being written and may be closed by the writer, so it is treated as
+// non-replayable: automatic retries must not resend an already consumed
+// stream. The check must be evaluated before the first attempt writes the
+// body, since writing clears the stream reference.
+func (req *Request) IsReplayable() bool {
+	return !req.IsBodyStream()
+}
+
 func (req *Request) BodyStream() io.Reader {
 	if req.bodyStream == nil {
 		return NoBody

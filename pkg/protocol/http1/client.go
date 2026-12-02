@@ -388,6 +388,12 @@ func (c *HostClient) Do(ctx context.Context, req *protocol.Request, resp *protoc
 		isDefaultRetryFunc = false
 	}
 
+	// Capture body replayability before the first attempt writes the body.
+	// Writing a body stream consumes and clears (and possibly closes) it, so
+	// evaluating req.IsBodyStream() in the retry decision below would miss
+	// one-shot streams and replay an empty/consumed body.
+	bodyReplayable := req.IsReplayable()
+
 	atomic.AddInt32(&c.pendingRequests, 1)
 	req.Options().StartRequest()
 	for {
@@ -416,7 +422,7 @@ func (c *HostClient) Do(ctx context.Context, req *protocol.Request, resp *protoc
 		// keep-alive connection on timeout.
 		//
 		// Apache and nginx usually do this.
-		if canIdempotentRetry && client.DefaultRetryIf(req, resp, err) && errors.Is(err, errs.ErrBadPoolConn) {
+		if bodyReplayable && canIdempotentRetry && client.DefaultRetryIf(req, resp, err) && errors.Is(err, errs.ErrBadPoolConn) {
 			connAttempts++
 			continue
 		}
@@ -427,6 +433,12 @@ func (c *HostClient) Do(ctx context.Context, req *protocol.Request, resp *protoc
 
 		attempts++
 		if attempts >= maxAttempts {
+			break
+		}
+
+		// A consumed one-shot body must never be replayed automatically,
+		// even if a custom retry function asks for another attempt.
+		if !bodyReplayable {
 			break
 		}
 

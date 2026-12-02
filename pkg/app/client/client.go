@@ -456,12 +456,12 @@ func (c *Client) DoRedirects(ctx context.Context, req *protocol.Request, resp *p
 // and AcquireResponse in performance-critical code.
 func (c *Client) Do(ctx context.Context, req *protocol.Request, resp *protocol.Response) error {
 	if c.mws == nil {
-		return c.do(ctx, req, resp)
+		return c.doWithRetry(ctx, req, resp)
 	}
 	if c.lastMiddleware != nil {
-		return c.mws(c.lastMiddleware(c.do))(ctx, req, resp)
+		return c.mws(c.lastMiddleware(c.doWithRetry))(ctx, req, resp)
 	}
-	return c.mws(c.do)(ctx, req, resp)
+	return c.mws(c.doWithRetry)(ctx, req, resp)
 }
 
 func (c *Client) do(ctx context.Context, req *protocol.Request, resp *protocol.Response) error {
@@ -677,9 +677,13 @@ func newHttp1OptionFromClient(c *Client) *http1.ClientOptions {
 		DisablePathNormalizing:        c.options.DisablePathNormalizing,
 		MaxConnWaitTimeout:            c.options.MaxConnWaitTimeout,
 		ResponseBodyStream:            c.options.ResponseBodyStream,
-		RetryConfig:                   c.options.RetryConfig,
-		RetryIfFunc:                   c.RetryIfFunc,
-		StateObserve:                  c.options.HostClientStateObserve,
-		ObservationInterval:           c.options.ObservationInterval,
+		// Retry policy is owned by Client.doWithRetry instead of the
+		// HostClient loop: each client-level retry re-enters c.do and lets
+		// the service-discovery hook re-confirm the instance generation.
+		// Propagating RetryConfig/RetryIfFunc here would nest a second retry
+		// loop pinned to one HostClient address and defeat re-selection.
+		// HostClient still performs its connection-level stale-pool recovery.
+		StateObserve:        c.options.HostClientStateObserve,
+		ObservationInterval: c.options.ObservationInterval,
 	}
 }

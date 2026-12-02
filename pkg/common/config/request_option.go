@@ -16,9 +16,21 @@
 
 package config
 
-import "time"
+import (
+	"context"
+	"time"
+)
 
 var preDefinedOpts []RequestOption
+
+// ReselectHook is installed by service-discovery middlewares to bind one
+// logical client call to a selection intent. It is invoked by the client
+// retry loop before every retry attempt so that the instance generation can
+// be re-confirmed against a concurrently refreshed discovery result.
+//
+// The hook returns the address (and the current generation) to dial for the
+// next attempt. It is nil for ordinary (non-service-discovery) calls.
+type ReselectHook func(ctx context.Context) (addr string, generation uint64, err error)
 
 type RequestOptions struct {
 	tags map[string]string
@@ -31,6 +43,11 @@ type RequestOptions struct {
 	// if <= 0, means not set
 	requestTimeout time.Duration
 	start          time.Time
+
+	// reselectHook is the per-logical-call selection re-confirmation hook
+	// installed by the service-discovery middleware. It is not copied by
+	// CopyTo because it is bound to one client call and its selected intent.
+	reselectHook ReselectHook
 }
 
 // RequestOption is the only struct to set request-level options.
@@ -125,6 +142,19 @@ func (o *RequestOptions) Tags() map[string]string {
 
 func (o *RequestOptions) IsSD() bool {
 	return o.isSD
+}
+
+// SetReselectHook installs the per-call selection re-confirmation hook used
+// by the client retry loop. It is normally set by the service-discovery
+// middleware and should not be called by request authors.
+func (o *RequestOptions) SetReselectHook(hook ReselectHook) {
+	o.reselectHook = hook
+}
+
+// ReselectHook returns the installed selection re-confirmation hook, or nil
+// when the call is not bound to a service-discovery selection intent.
+func (o *RequestOptions) ReselectHook() ReselectHook {
+	return o.reselectHook
 }
 
 func (o *RequestOptions) DialTimeout() time.Duration {

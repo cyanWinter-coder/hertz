@@ -44,11 +44,25 @@ func Discovery(resolver discovery.Resolver, opts ...ServiceDiscoveryOption) clie
 	return func(next client.Endpoint) client.Endpoint {
 		return func(ctx context.Context, req *protocol.Request, resp *protocol.Response) (err error) {
 			if req.Options() != nil && req.Options().IsSD() {
-				ins, err := f.GetInstance(ctx, req)
+				// Bind this logical call to one selection intent. The initial
+				// instance is picked from the current discovery generation;
+				// the hook below re-confirms that generation before every
+				// retry, so a concurrent instance-list refresh is observed
+				// instead of retrying the already selected stale instance.
+				selection, err := f.Bind(ctx, req)
 				if err != nil {
 					return err
 				}
-				req.SetHost(ins.Address().String())
+				req.SetHost(selection.Instance().Address().String())
+				req.Options().SetReselectHook(func(hookCtx context.Context) (string, uint64, error) {
+					ins, reconfirmErr := selection.Reconfirm(hookCtx, req)
+					if reconfirmErr != nil {
+						return "", selection.Generation(), reconfirmErr
+					}
+					addr := ins.Address().String()
+					req.SetHost(addr)
+					return addr, selection.Generation(), nil
+				})
 			}
 			return next(ctx, req, resp)
 		}
