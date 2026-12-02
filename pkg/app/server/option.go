@@ -169,6 +169,10 @@ func WithHostPorts(hp string) config.Option {
 // Note: This will update Network and Addr based on the listener's address,
 // and reset ListenConfig since it's not needed when a listener is provided.
 //
+// Calling WithListener more than once (or combining it with WithListeners)
+// makes the server serve on every provided listener under one coordinated
+// lifecycle; a failure while starting one listener rolls back the others.
+//
 // WARNING: Custom net.Listener implementations may not be supported by cloudwego/netpoll.
 // If your custom listener doesn't support netpoll, you need to explicitly set the transporter to the standard library:
 //
@@ -179,6 +183,33 @@ func WithListener(ln net.Listener) config.Option {
 		o.Network = ln.Addr().Network()
 		o.Addr = ln.Addr().String()
 		o.ListenConfig = nil
+		o.Listeners = append(o.Listeners, ln)
+	}}
+}
+
+// WithListeners sets the listeners the server should serve on together.
+//
+// All listeners share the same engine, routes, TLS configuration and
+// lifecycle. The server starts every listener; if binding any of them fails,
+// the listeners already started are closed as rollback and Run returns the
+// failure. Shutdown drains all listeners concurrently and Close stops all of
+// them idempotently.
+//
+// This is useful for serving plain TCP and TLS on separate ports, or for
+// listening on multiple addresses at once. When TLS is configured via
+// WithTLS, every listener is wrapped with the same TLS config.
+//
+// For custom net.Listener implementations that netpoll cannot use, also pass
+// WithTransport(standard.NewTransporter).
+func WithListeners(lns ...net.Listener) config.Option {
+	return config.Option{F: func(o *config.Options) {
+		o.Listeners = append(o.Listeners, lns...)
+		if o.Listener == nil && len(lns) > 0 {
+			o.Listener = lns[0]
+			o.Network = lns[0].Addr().Network()
+			o.Addr = lns[0].Addr().String()
+			o.ListenConfig = nil
+		}
 	}}
 }
 

@@ -18,6 +18,7 @@ package server
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"os/signal"
 	"syscall"
@@ -53,28 +54,124 @@ func Default(opts ...config.Option) *Hertz {
 }
 
 // Spin runs the server until catching os.Signal or error returned by h.Run().
+//
+// The lifecycle is coordinated by the underlying Engine:
+//
+//   - The first close signal (SIGHUP|SIGINT|SIGTERM) triggers a graceful
+//     Shutdown: listeners stop accepting and in-flight requests are drained
+//     within ExitWaitTimeout.
+//   - A close signal repeated while draining forces an immediate Close.
+//   - If Run returns an error (for example a listener failed to bind), the
+//     listener/transport resources are rolled back and Spin returns.
+//
+// Every shutdown/close entry point is idempotent, so duplicate or repeated
+// signals never leave transports open and never cause a double-close panic.
 func (h *Hertz) Spin() {
-	errCh := make(chan error)
+	// Buffered so the registry hook error and the Run result can both be
+	// delivered without blocking the producers.
+	errCh := make(chan error, 1)
 	h.initOnRunHooks(errCh)
+
 	go func() {
+		// Run has its own panic boundary and rollback; this guard is the
+		// last resort so a stray panic cannot crash the process or stall the
+		// signal waiter.
+		defer func() {
+			if r := recover(); r != nil {
+				errCh <- fmt.Errorf("hertz run panic: %v", r)
+			}
+		}()
 		errCh <- h.Run()
 	}()
 
-	signalWaiter := waitSignal
 	if h.signalWaiter != nil {
-		signalWaiter = h.signalWaiter
-	}
-
-	if err := signalWaiter(errCh); err != nil {
-		hlog.SystemLogger().Errorf("Receive close signal: error=%v", err)
-		if err := h.Engine.Close(); err != nil {
-			hlog.SystemLogger().Errorf("Close error=%v", err)
+		// Custom signal waiter keeps the historical contract: a non-nil
+		// returned error means exit immediately (Close with rollback); a nil
+		// result means graceful shutdown.
+		if err := h.signalWaiter(errCh); err != nil {
+			hlog.SystemLogger().Errorf("Receive close signal: error=%v", err)
+			if err := h.Engine.Close(); err != nil {
+				hlog.SystemLogger().Errorf("Close error=%v", err)
+			}
+			return
+		}
+		if err := h.Shutdown(context.Background()); err != nil {
+			hlog.SystemLogger().Errorf("Shutdown error=%v", err)
 		}
 		return
 	}
 
-	if err := h.Shutdown(context.Background()); err != nil {
-		hlog.SystemLogger().Errorf("Shutdown error=%v", err)
+	h.spinWithDefaultSignals(errCh)
+}
+
+// defaultCloseSignals returns the signals that trigger a graceful shutdown.
+// SIGHUP is skipped when it is ignored (for example when launched by some
+// process supervisors).
+func defaultCloseSignals() []os.Signal {
+	signalToNotify := []os.Signal{syscall.SIGINT, syscall.SIGHUP, syscall.SIGTERM}
+	if signal.Ignored(syscall.SIGHUP) {
+		return []os.Signal{syscall.SIGINT, syscall.SIGTERM}
+	}
+	return signalToNotify
+}
+
+// spinWithDefaultSignals registers the process signals and runs the default
+// lifecycle loop.
+func (h *Hertz) spinWithDefaultSignals(errCh <-chan error) {
+	signals := make(chan os.Signal, 4)
+	signal.Notify(signals, defaultCloseSignals()...)
+	defer signal.Stop(signals)
+	h.runDefaultSpin(errCh, signals)
+}
+
+// runDefaultSpin contains the signal-driven lifecycle loop. It is separated
+// from signal registration so tests can drive repeated-close behavior with a
+// synthetic signal channel instead of sending real signals to the process.
+func (h *Hertz) runDefaultSpin(errCh <-chan error, signals <-chan os.Signal) {
+	select {
+	case err := <-errCh:
+		// Run exited before any signal: listen failure, OnRun hook error or
+		// an unexpected transport exit. Run already rolled resources back;
+		// Close is idempotent and guarantees no transport is left open.
+		if err != nil {
+			hlog.SystemLogger().Errorf("Server stopped with error: %v", err)
+		}
+		if err := h.Engine.Close(); err != nil {
+			hlog.SystemLogger().Errorf("Close error=%v", err)
+		}
+		return
+	case sig := <-signals:
+		hlog.SystemLogger().Infof("Received signal: %s\n", sig)
+	}
+
+	// First close signal: enter the draining phase. Run Shutdown in its own
+	// goroutine so a repeated signal can interrupt the wait.
+	shutdownDone := make(chan error, 1)
+	go func() {
+		shutdownDone <- h.Shutdown(context.Background())
+	}()
+
+	for {
+		select {
+		case err := <-shutdownDone:
+			if err != nil {
+				hlog.SystemLogger().Errorf("Shutdown error=%v", err)
+			}
+			return
+		case sig := <-signals:
+			// Repeated close signal: stop accepting and release resources
+			// immediately. Engine.Close is idempotent; the in-flight
+			// Shutdown coordination converges on the same state.
+			hlog.SystemLogger().Warnf("Received repeated signal: %s, forcing close", sig)
+			if err := h.Engine.Close(); err != nil {
+				hlog.SystemLogger().Errorf("Close error=%v", err)
+			}
+			return
+		case <-errCh:
+			// Run has exited (typically because Shutdown closed the
+			// listener). Consume the notification and keep waiting for the
+			// Shutdown procedure to finish.
+		}
 	}
 }
 
@@ -87,11 +184,12 @@ func (h *Hertz) SetCustomSignalWaiter(f func(err chan error) error) {
 
 // Default implementation for signal waiter.
 // SIGHUP|SIGINT|SIGTERM triggers graceful shutdown.
+//
+// Deprecated: Spin now handles the default signal lifecycle internally,
+// including repeated signals; this helper is retained for compatibility with
+// custom waiters and external callers.
 func waitSignal(errCh chan error) error {
-	signalToNotify := []os.Signal{syscall.SIGINT, syscall.SIGHUP, syscall.SIGTERM}
-	if signal.Ignored(syscall.SIGHUP) {
-		signalToNotify = []os.Signal{syscall.SIGINT, syscall.SIGTERM}
-	}
+	signalToNotify := defaultCloseSignals()
 
 	signals := make(chan os.Signal, 1)
 	signal.Notify(signals, signalToNotify...)

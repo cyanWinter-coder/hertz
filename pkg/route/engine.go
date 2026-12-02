@@ -51,6 +51,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -189,6 +190,23 @@ type Engine struct {
 	// Indicates the engine status (Init/Running/Shutdown/Closed).
 	status uint32
 
+	// phase is the explicit lifecycle phase (see Phase). It follows the
+	// same transitions as status but additionally distinguishes draining
+	// and stopping. Updated atomically; safe to read via Phase.
+	phase uint32
+
+	// shutdown/close coordination makes repeated and concurrent
+	// Shutdown/Close calls idempotent and lets callers join the first
+	// procedure instead of touching the transport twice.
+	shutdownMu sync.Mutex
+	shutdown   *shutdownCoord
+	closeMu    sync.Mutex
+	close      *closeCoord
+
+	// runDone is closed once Run returns; runOnce guarantees it closes once.
+	runDone chan struct{}
+	runOnce sync.Once
+
 	// Hook functions get triggered sequentially when engine start
 	OnRun []CtxErrCallback
 
@@ -232,6 +250,9 @@ func getTransporterName(transporter network.Transporter) (tName string) {
 			tName = unknownTransporterName
 		}
 	}()
+	if namer, ok := transporter.(network.TransporterNamer); ok {
+		return namer.TransporterName()
+	}
 	t := reflect.ValueOf(transporter).Type().String()
 	tName = strings.Split(strings.TrimPrefix(t, "*"), ".")[0]
 	return tName
@@ -299,19 +320,69 @@ func (engine *Engine) NewContext() *app.RequestContext {
 // Shutdown starts the server's graceful exit by next steps:
 //
 //  1. Trigger OnShutdown hooks concurrently and wait them until wait timeout or finish
-//  2. Close the net listener, which means new connection won't be accepted
-//  3. Wait all connections get closed:
+//  2. Deregister the service from the registry (if configured)
+//  3. Close the net listener, which means new connection won't be accepted
+//  4. Wait all connections get closed:
 //     One connection gets closed after reaching out the shorter time of processing
 //     one request (in hand or next incoming), idleTimeout or ExitWaitTime
-//  4. Exit
-func (engine *Engine) Shutdown(ctx context.Context) (err error) {
-	if atomic.LoadUint32(&engine.status) != statusRunning {
-		return errStatusNotRunning
-	}
-	if !atomic.CompareAndSwapUint32(&engine.status, statusRunning, statusShutdown) {
-		return
+//  5. Exit
+//
+// Shutdown is idempotent and safe for concurrent or repeated calls: only the
+// first call performs the drain; later calls wait for and return its result.
+// If the drain deadline expires while requests are still in flight, Shutdown
+// returns an error wrapping ErrDrainTimeout so the caller gets an explicit
+// drain result instead of a silent success.
+func (engine *Engine) Shutdown(ctx context.Context) error {
+	// Serialize the decision so that coord publication and the
+	// running -> shutdown transition are observed atomically by concurrent
+	// or repeated calls. Callers that find an existing coord join the first
+	// drain and share its result.
+	engine.shutdownMu.Lock()
+	if coord := engine.shutdown; coord != nil {
+		engine.shutdownMu.Unlock()
+		return coord.wait(ctx)
 	}
 
+	status := atomic.LoadUint32(&engine.status)
+	if status == statusClosed {
+		// Run has already exited and released everything (listener failure,
+		// a previous Close, ...). Repeated shutdown is a no-op success.
+		engine.shutdownMu.Unlock()
+		return nil
+	}
+	if status != statusRunning {
+		// Never started (or Init/MarkAsRunning not reached): preserve the
+		// historical error contract and do not publish a coord.
+		engine.shutdownMu.Unlock()
+		return errStatusNotRunning
+	}
+	// All Shutdown transitions pass through the mutex above, so the CAS is
+	// the authoritative guard against any non-Shutdown status change.
+	if !atomic.CompareAndSwapUint32(&engine.status, statusRunning, statusShutdown) {
+		engine.shutdownMu.Unlock()
+		return errStatusNotRunning
+	}
+	coord := newShutdownCoord()
+	engine.shutdown = coord
+	engine.shutdownMu.Unlock()
+
+	engine.setPhase(PhaseDraining)
+	err := engine.gracefulShutdown(ctx)
+	// The drain procedure (hooks/registry/transport wait) has concluded.
+	// A drain timeout is still a concluded stop attempt with an explicit
+	// result; an early abort (e.g. registry deregister failure before the
+	// transport is stopped) leaves the phase at Draining so a caller can
+	// force Close.
+	if err == nil || errors.Is(err, ErrDrainTimeout) {
+		engine.setPhase(PhaseStopped)
+	}
+	coord.finish(err)
+	return err
+}
+
+// gracefulShutdown runs the hook/registry/transport drain sequence. It keeps
+// the historical ordering and timing contracts used by existing tests.
+func (engine *Engine) gracefulShutdown(ctx context.Context) (err error) {
 	opt := engine.GetOptions()
 	hlog.SystemLogger().Infof("Begin graceful shutdown, wait at most %s ...", opt.ExitWaitTimeout)
 
@@ -344,8 +415,8 @@ func (engine *Engine) Shutdown(ctx context.Context) (err error) {
 	}
 
 	// call transport shutdown
-	if err := engine.transport.Shutdown(ctx); err != ctx.Err() {
-		return err
+	if err = engine.transport.Shutdown(ctx); err != nil {
+		return engine.normalizeDrainError(ctx, err)
 	}
 
 	return
@@ -364,24 +435,79 @@ func (engine *Engine) executeOnShutdownHooks(ctx context.Context) {
 }
 
 func (engine *Engine) Run() (err error) {
+	// Notify Done() observers on every exit path.
+	defer engine.markRunDone()
+
+	// A panic escaping a transporter (the netpoll transporter historically
+	// panics when binding fails) must not crash the caller's goroutine or the
+	// whole process: convert it to an error, roll back listener resources and
+	// leave the engine in the terminal stopped phase.
+	defer func() {
+		if r := recover(); r != nil {
+			hlog.SystemLogger().Errorf("Engine run panicked: %v\n%s", r, debug.Stack())
+			engine.rollbackAfterRunFailure()
+			atomic.StoreUint32(&engine.status, statusClosed)
+			engine.setPhase(PhaseStopped)
+			err = fmt.Errorf("hertz engine run panicked: %v", r)
+		}
+	}()
+
 	if err = engine.Init(); err != nil {
+		// status == 0 means the first Init failed while loading the protocol
+		// suite and no startup ownership was taken. Otherwise Init failed
+		// because the engine was already initialized (e.g. a duplicate Run);
+		// do not touch the running instance's state or resources.
+		if atomic.LoadUint32(&engine.status) == 0 {
+			engine.setPhase(PhaseStopped)
+		}
 		return err
 	}
+	engine.setPhase(PhaseStarting)
 
 	// trigger hooks if any
 	ctx := context.Background()
 	for i := range engine.OnRun {
 		if err = engine.OnRun[i](ctx); err != nil {
+			engine.rollbackAfterRunFailure()
+			atomic.StoreUint32(&engine.status, statusClosed)
+			engine.setPhase(PhaseStopped)
 			return err
 		}
 	}
 
 	if err = engine.MarkAsRunning(); err != nil {
+		engine.rollbackAfterRunFailure()
+		atomic.StoreUint32(&engine.status, statusClosed)
+		engine.setPhase(PhaseStopped)
 		return err
 	}
+	engine.setPhase(PhaseRunning)
+	// Keep the historical low-level status terminal transition on Run exit
+	// (existing tests and IsRunning rely on it). The explicit Phase is owned
+	// by the lifecycle procedures: Shutdown moves Draining -> Stopped only
+	// after its drain wait returns, and Close moves to Stopping -> Stopped.
+	// Run's accept loop may exit as soon as the listener is closed while
+	// Shutdown is still draining active requests, so Run must not mark the
+	// phase Stopped here.
 	defer atomic.StoreUint32(&engine.status, statusClosed)
 
-	return engine.listenAndServe()
+	serveErr := engine.listenAndServe()
+	if serveErr != nil {
+		// Listen/accept failure or an unexpected serve exit: release any
+		// transport/listener resources allocated for this run so no transport
+		// is left open. Close is idempotent and marks PhaseStopped.
+		engine.rollbackAfterRunFailure()
+		return serveErr
+	}
+	return nil
+}
+
+// rollbackAfterRunFailure releases transport resources after a failed start
+// or serve exit.
+func (engine *Engine) rollbackAfterRunFailure() {
+	if err := engine.Close(); err != nil {
+		hlog.SystemLogger().Errorf("Rollback close error=%v", err)
+	}
 }
 
 func (engine *Engine) Init() error {
@@ -481,11 +607,47 @@ func logError(conn network.Conn, err error) {
 	hlog.SystemLogger().Errorf(hlog.EngineErrorFormat, err.Error(), rip)
 }
 
+// Close immediately stops the engine and releases its transport and listener
+// resources. It is idempotent and safe for repeated or concurrent calls: the
+// first call performs the stop and every later call waits for and returns the
+// same result.
+//
+// Unlike Shutdown, Close does not run OnShutdown hooks or wait for in-flight
+// requests to drain; it is the rollback/force-stop path used after a startup
+// failure or a repeated close signal.
 func (engine *Engine) Close() error {
-	if engine.htmlRender != nil {
-		engine.htmlRender.Close() //nolint:errcheck
+	engine.closeMu.Lock()
+	coord := engine.close
+	engine.closeMu.Unlock()
+	if coord != nil {
+		return coord.wait()
 	}
-	return engine.transport.Close()
+
+	coord = newCloseCoord()
+	engine.closeMu.Lock()
+	if engine.close != nil {
+		coord = engine.close
+		engine.closeMu.Unlock()
+		return coord.wait()
+	}
+	engine.close = coord
+	engine.closeMu.Unlock()
+
+	engine.setPhase(PhaseStopping)
+
+	if engine.htmlRender != nil {
+		_ = engine.htmlRender.Close() //nolint:errcheck
+	}
+	closeErr := engine.transport.Close()
+
+	// Make the terminal state visible even when Run has already returned
+	// (its deferred status store races with this call) or when Close is used
+	// for cleanup without a running Run.
+	atomic.StoreUint32(&engine.status, statusClosed)
+	engine.setPhase(PhaseStopped)
+
+	coord.finish(closeErr)
+	return closeErr
 }
 
 func (engine *Engine) GetServerName() []byte {
@@ -635,6 +797,66 @@ func (engine *Engine) initDefaultBinder(bindConfig interface{}, vf binding.Valid
 	engine.binder = binding.NewDefaultBinder(bConf)
 }
 
+// newEngineTransporter builds the transporter for an engine.
+//
+// The historical single-transporter path is preserved exactly: when at most
+// one listener is configured through Options.Listener, the configured/default
+// transporter is constructed with the original options. When several
+// listeners are configured (repeated WithListener or WithListeners), one
+// child transporter is built per listener and coordinated by a
+// network.MultiTransporter so startup rollback and shutdown/close cover all
+// listeners uniformly.
+func newEngineTransporter(opt *config.Options) network.Transporter {
+	newOne := func(o *config.Options) network.Transporter {
+		if o.TransporterNewer != nil {
+			return o.TransporterNewer(o)
+		}
+		return defaultTransporter(o)
+	}
+
+	listeners := opt.Listeners
+	// WithListener always appends to Listeners and also sets Listener; keep
+	// the primary Listener in the set for options that only populate it.
+	if opt.Listener != nil {
+		already := false
+		for _, ln := range listeners {
+			if ln == opt.Listener {
+				already = true
+				break
+			}
+		}
+		if !already {
+			listeners = append([]net.Listener{opt.Listener}, listeners...)
+		}
+	}
+
+	if len(listeners) == 0 {
+		return newOne(opt)
+	}
+	if len(listeners) == 1 && listeners[0] == opt.Listener {
+		// Classic single-listener path: the transporter reads opt.Listener
+		// (and Network/Addr) itself.
+		return newOne(opt)
+	}
+
+	children := make([]network.Transporter, 0, len(listeners))
+	for _, ln := range listeners {
+		childOpt := *opt // shallow copy; read-only fields such as TLS are shared safely
+		childOpt.Listener = ln
+		childOpt.Listeners = nil
+		childOpt.ListenConfig = nil
+		if ln.Addr() != nil {
+			childOpt.Network = ln.Addr().Network()
+			childOpt.Addr = ln.Addr().String()
+		}
+		children = append(children, newOne(&childOpt))
+	}
+	if len(children) == 1 {
+		return children[0]
+	}
+	return network.NewMultiTransporter(children...)
+}
+
 func NewEngine(opt *config.Options) *Engine {
 	engine := &Engine{
 		trees: make(MethodTrees, 0, 9),
@@ -643,17 +865,15 @@ func NewEngine(opt *config.Options) *Engine {
 			basePath: opt.BasePath,
 			root:     true,
 		},
-		transport:             defaultTransporter(opt),
+		transport:             newEngineTransporter(opt),
 		tracerCtl:             &internalStats.Controller{},
 		protocolServers:       make(map[string]protocol.Server),
 		protocolStreamServers: make(map[string]protocol.StreamServer),
 		enableTrace:           true,
 		options:               opt,
+		runDone:               make(chan struct{}),
 	}
 	engine.initBinderAndValidator(opt)
-	if opt.TransporterNewer != nil {
-		engine.transport = opt.TransporterNewer(opt)
-	}
 	engine.RouterGroup.engine = engine
 
 	traceLevel := initTrace(engine)

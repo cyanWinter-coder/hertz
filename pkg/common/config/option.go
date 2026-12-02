@@ -77,10 +77,19 @@ type Options struct {
 	Tracers                      []interface{}
 	TraceLevel                   interface{}
 	Listener                     net.Listener
-	ListenConfig                 *net.ListenConfig
-	BindConfig                   interface{}
-	CustomBinder                 interface{}
-	CustomValidator              interface{}
+	// Listeners holds additional/pre-created listeners the engine serves on
+	// together. When more than one listener is configured (via repeated
+	// WithListener calls or WithListeners), the engine coordinates all of
+	// them as a single lifecycle: a startup failure rolls back the listeners
+	// already bound, and Shutdown/Close drains or stops all of them.
+	//
+	// Listener remains the primary listener used by single-listener paths and
+	// by custom TransporterNewer implementations that only read Options.Listener.
+	Listeners       []net.Listener
+	ListenConfig    *net.ListenConfig
+	BindConfig      interface{}
+	CustomBinder    interface{}
+	CustomValidator interface{}
 
 	// Deprecated: Use CustomValidator with a ValidatorFunc instead
 	ValidateConfig interface{}
